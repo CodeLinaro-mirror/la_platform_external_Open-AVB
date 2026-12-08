@@ -83,14 +83,23 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
 #include <atomic>
 #include <limits.h>
 #include <syslog.h>
+#include <string>
 #include <stdarg.h>
 #include <stdio.h>
 #include <dirent.h>
 
 #ifdef ANDROID
 #include <log/log.h>
+#ifndef pthread_mutex_consistent
+#define pthread_mutex_consistent(mutex) (0)
+#endif
 #else
 #include <syslog.h>
+#endif
+
+#ifdef DLT_AVAILABLE
+#include <dlt/dlt.h>
+#include <unistd.h>
 #endif
 
 #ifdef __cplusplus
@@ -127,19 +136,39 @@ pthread_mutex_t gInitMutex = PTHREAD_MUTEX_INITIALIZER;
 #endif
 #endif
 #define SCT_SHM_SIZE 0x2000
-#ifndef LOG_ERROR
-#define LOG_ERROR    1
-#endif
-#ifndef LOG_WARNING
-#define LOG_WARNING     2
-#endif
-#ifndef LOG_INFO
-#define LOG_INFO     3
-#endif
-#ifndef LOG_DEBUG
-#define LOG_DEBUG    4
-#endif
-#define GPTP_LOG_LEVEL LOG_INFO
+
+#ifdef DLT_AVAILABLE
+
+typedef enum {
+    HELPER_GPTP_LOG_LVL_CRITICAL = DLT_LOG_FATAL,
+    HELPER_GPTP_LOG_LVL_ERROR = DLT_LOG_ERROR,
+    HELPER_GPTP_LOG_LVL_EXCEPTION = DLT_LOG_ERROR,
+    HELPER_GPTP_LOG_LVL_WARNING = DLT_LOG_WARN,
+    HELPER_GPTP_LOG_LVL_INFO = DLT_LOG_INFO,
+    HELPER_GPTP_LOG_LVL_STATUS = DLT_LOG_INFO,
+    HELPER_GPTP_LOG_LVL_DEBUG = DLT_LOG_DEBUG,
+    HELPER_GPTP_LOG_LVL_VERBOSE = DLT_LOG_VERBOSE,
+} HELPER_GPTP_LOG_LEVEL;
+
+#else
+
+typedef enum {
+    HELPER_GPTP_LOG_LVL_CRITICAL,
+    HELPER_GPTP_LOG_LVL_ERROR,
+    HELPER_GPTP_LOG_LVL_EXCEPTION,
+    HELPER_GPTP_LOG_LVL_WARNING,
+    HELPER_GPTP_LOG_LVL_INFO,
+    HELPER_GPTP_LOG_LVL_STATUS,
+    HELPER_GPTP_LOG_LVL_DEBUG,
+    HELPER_GPTP_LOG_LVL_VERBOSE,
+} HELPER_GPTP_LOG_LEVEL;
+
+#endif //DLT_AVAILABLE
+
+
+#define GPTP_LOG_LEVEL HELPER_GPTP_LOG_LVL_INFO
+
+
 #ifdef ANDROID
 
 #define LOGE(fmt, ...) __android_log_print (ANDROID_LOG_ERROR,"libgptp", fmt, __VA_ARGS__)
@@ -155,12 +184,13 @@ enum _LOGGER_SEVERITY {
 };
 
 #endif
+
 #ifndef ANDROID
 
-#define GPTP_LOG_ERROR(fmt, ...) system_log(LOG_ERROR, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__)
-#define GPTP_LOG_WARNING(fmt, ...) system_log(LOG_WARNING, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__)
-#define GPTP_LOG_INFO(fmt, ...) system_log(LOG_INFO, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__)
-#define GPTP_LOG_DEBUG(fmt, ...) system_log(LOG_DEBUG, "[%d:%s:%d] " fmt ,gettid(),  __FUNCTION__, __LINE__,##__VA_ARGS__)
+#define GPTP_LOG_ERROR(fmt, ...) helpergptpLog(HELPER_GPTP_LOG_LVL_ERROR, "ERROR    ", __func__, __LINE__, fmt, ## __VA_ARGS__)
+#define GPTP_LOG_WARNING(fmt, ...) helpergptpLog(HELPER_GPTP_LOG_LVL_WARNING, "WARNING  ", __func__, __LINE__, fmt, ## __VA_ARGS__)
+#define GPTP_LOG_INFO(fmt, ...) helpergptpLog(HELPER_GPTP_LOG_LVL_INFO, "INFO     ", __func__, __LINE__, fmt, ## __VA_ARGS__)
+#define GPTP_LOG_DEBUG(fmt, ...) helpergptpLog(HELPER_GPTP_LOG_LVL_DEBUG, "DEBUG    ", __func__, __LINE__, fmt, ## __VA_ARGS__)
 
 #else
 
@@ -232,6 +262,10 @@ typedef struct {
 static bool bInitialized = false;
 static bool bServiceConnect = false;
 
+#ifdef DLT_AVAILABLE
+static constexpr uint32_t DLT_RESEND_ATEXIT_TIMEOUT = 100;  // 100ms
+#endif
+
 /* Pipe file descriptors for cleanup the loop */
 int pipefd[2];
 fd_set readfds;
@@ -248,6 +282,7 @@ static clockid_t rgptp_clkid = -1;
 #endif
 
 static pthread_t thread_id;
+static bool thread_running = false;
 static int sock = -1;
 
 #ifdef LE_GVM
@@ -289,15 +324,125 @@ typedef struct {
     syncInterval_t syncInterval;
 } sct_gptp_data;
 
-void system_log(int loglevel, const char *s, ...)
-{
-    va_list arg = {};
+#ifdef DLT_AVAILABLE
+DLT_DECLARE_CONTEXT(dlt_con_helpergptp);
 
-    if (loglevel == LOG_ERROR || loglevel <= GPTP_LOG_LEVEL) {
-        va_start(arg, s);
-        vsyslog(loglevel, s, arg);
-        va_end(arg);
+/**
+* Get current running process path.
+*/
+std::string getCurrentProcessPath()
+{
+    char path[PATH_MAX];
+    ssize_t count        = readlink("/proc/self/exe", path, PATH_MAX);
+    std::string fullPath = std::string(path, (count > 0) ? count : 0);
+    return fullPath;
+}
+
+/**
+* Get current running application name.
+*/
+std::string getCurrentAppName()
+{
+    std::string path = getCurrentProcessPath();
+    auto const pos   = path.find_last_of('/');
+    return path.substr(pos + 1);
+}
+
+std::string getAppId(std::string appIdDesc)
+{
+    std::string appId = "";
+    int size = appIdDesc.length();
+    appId += std::toupper(appIdDesc[0]);
+
+    // Generating the appID for the application. The appID should only be a maximum of 4 characters.
+    // Example- if the app name is location_test_app, our appId should be "lta"
+    // If the app name is xtra-daemon, the appId would be "xd".
+    // However, if 2 apps have the same name like xtra_daemon or xtra-daemon,
+    // the appId would still be xd.
+    for (int itr = 1; itr < size; itr++) {
+        if (((appIdDesc[itr] == '_') || (appIdDesc[itr] == '-'))
+                && ((itr + 1) < size)) {
+            appId += std::toupper(appIdDesc[itr + 1]);
+        }
+
+        if (appId.length() == 4) {
+            return appId;
+        }
     }
+
+    // There are applications like "rild", so appID can be the first 4 characters.
+    if (appId.length() == 1) {
+        int count = 3;
+        int itr   = 1;
+
+        while ((itr < size) && (count > 0)) {
+            appId += std::toupper(appIdDesc[itr]);
+            itr++;
+            count--;
+        }
+    }
+
+    return appId;
+}
+#endif
+
+void helpergptplogRegister(void)
+{
+#ifdef DLT_AVAILABLE
+    // Register application ID
+    char appId[DLT_ID_SIZE + 1];
+    DltReturnValue ret = dlt_get_appid(appId);
+
+    if ((ret != DLT_RETURN_OK) || (strncmp(appId, "SYS", DLT_ID_SIZE) == 0)
+            || (strncmp(appId, "", DLT_ID_SIZE) == 0)) {
+        if (ret == DLT_RETURN_OK) {
+            DLT_UNREGISTER_APP();
+        }
+
+        std::string appIdDesc = getCurrentAppName();
+        std::string appIdStr = getAppId(appIdDesc);
+        DLT_REGISTER_APP(appIdStr.c_str(), "OpenAVB HelpergPTP");
+    } else {
+        syslog(LOG_ERR, "%s Dlt app ID already registered as %s", __FUNCTION__, appId);
+    }
+
+    // Register contexts
+    DLT_REGISTER_CONTEXT(dlt_con_helpergptp, "GNRL", "General Context");
+
+    // Set resend timeout
+    if (0 != dlt_set_resend_timeout_atexit(DLT_RESEND_ATEXIT_TIMEOUT)) {
+        syslog(LOG_ERR, "%s dlt_set_resend_timeout_atexit failed", __FUNCTION__);
+    }
+
+#endif
+}
+
+void helpergptplogUnregister(void)
+{
+#ifdef DLT_AVAILABLE
+    DLT_UNREGISTER_CONTEXT(dlt_con_helpergptp);
+    DLT_UNREGISTER_APP();
+#endif
+}
+
+void helpergptpLog(HELPER_GPTP_LOG_LEVEL level, const char *tag,
+                   const char *path, int line, const char *fmt, ...)
+{
+    char msg[1024];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, args);
+    va_end(args);
+#ifdef DLT_AVAILABLE
+    DLT_LOG(dlt_con_helpergptp, (DltLogLevelType)level, DLT_INT(gettid()),
+            DLT_STRING(path), DLT_INT(line), DLT_STRING(msg));
+#else
+
+    if (level == HELPER_GPTP_LOG_LVL_ERROR || level <= GPTP_LOG_LEVEL) {
+        syslog(level, "[%d:%s:%d] %s\n", gettid(), path, line, msg);
+    }
+
+#endif
 }
 
 #ifdef AVB_FEATURE_GVM_MODE
@@ -334,6 +479,33 @@ static void getVirtDevice(char* device_path)
 }
 #endif
 
+#define QTIMER_FREQ_HZ     19200000ULL
+#define QTIMER_TICKS_TO_NS(ticks) (((ticks) * 1000000000ULL) / QTIMER_FREQ_HZ)
+
+static inline uint64_t ptpClockTimeToNs(struct ptp_clock_time ptp_time)
+{
+    return ptp_time.sec * 1000000000LL + ptp_time.nsec;
+}
+
+static inline int64_t ptpClockTimeDiffNs(const struct ptp_clock_time *ptp_time_a,
+                                          const struct ptp_clock_time *ptp_time_b)
+{
+    /* Use signed arithmetic to handle backward clock steps (NTP slew, S2R resume). */
+    return (int64_t)ptpClockTimeToNs(*ptp_time_a) - (int64_t)ptpClockTimeToNs(*ptp_time_b);
+}
+
+static inline uint64_t extractQtimerTicks(const struct ptp_clock_time *ptp_time)
+{
+    return ((uint64_t)ptp_time->sec << 32) | (uint64_t)ptp_time->nsec;
+}
+
+/* Extract QTimer nanoseconds from ptp_clock_time (sec=upper32, nsec=lower32 of QTimer ticks).
+ * This is a TSC team agreement, not a standard PTP usage. */
+static inline uint64_t extractQtimerNs(const struct ptp_clock_time *ptp_time)
+{
+    return QTIMER_TICKS_TO_NS(extractQtimerTicks(ptp_time));
+}
+
 static int gptpClkInit(int *gptp_phc_fd)
 {
 #ifdef AVB_FEATURE_GVM_MODE
@@ -353,11 +525,6 @@ static int gptpClkInit(int *gptp_phc_fd)
         GPTP_LOG_LIMIT_ERROR(ERROR_LOG, "Failed to open PTP clock device\n");
         return false;
     }
-
-#ifndef AVB_FEATURE_GVM_MODE
-    close(*gptp_phc_fd);
-#endif
-
     return true;
 }
 
@@ -549,9 +716,31 @@ static int gptpMemInit(int *gptp_shm_fd, char **gptp_mmap)
     return true;
 }
 
+static int mutex_timedlock_ms(pthread_mutex_t *m, int timeout_ms)
+{
+    if (pthread_mutex_trylock(m) == 0)
+        return 0;
+
+    const int sleep_us = 1000;
+    long waited_us = 0;
+    long max_wait_us = (long)timeout_ms * 1000;
+
+    while (waited_us < max_wait_us) {
+        if (usleep(sleep_us) != 0 && errno != EINTR)
+            return -1;
+        waited_us += sleep_us;
+        if (pthread_mutex_trylock(m) == 0)
+            return 0;
+    }
+
+    return ETIMEDOUT;
+}
+
 /* gptp core function to copy gptp offset data from shared memory */
 static int gptpScaling(gPtpTimeData * td, char **memory_offset_buffer)
 {
+    int rc;
+
     LOCK();
 
     if ((td == NULL) || (*memory_offset_buffer == NULL)) {
@@ -569,7 +758,19 @@ static int gptpScaling(gPtpTimeData * td, char **memory_offset_buffer)
         UNLOCK();
         return false;
     }
-    pthread_mutex_lock((pthread_mutex_t *) *memory_offset_buffer);
+
+    rc = mutex_timedlock_ms((pthread_mutex_t *) *memory_offset_buffer, 50);
+    if (rc == EOWNERDEAD) {
+        GPTP_LOG_ERROR("gptpScaling: SHM mutex owner died (EOWNERDEAD), recovering\n");
+        pthread_mutex_consistent((pthread_mutex_t *) *memory_offset_buffer);
+        pthread_mutex_unlock((pthread_mutex_t *) *memory_offset_buffer);
+        UNLOCK();
+        return false;
+    } else if (rc != 0) {
+        GPTP_LOG_ERROR("gptpScaling: SHM mutex timedlock failed rc=%d, daemon may be dead\n", rc);
+        UNLOCK();
+        return false;
+    }
     memcpy(td, *memory_offset_buffer + sizeof(pthread_mutex_t), sizeof(*td));
     pthread_mutex_unlock((pthread_mutex_t *) *memory_offset_buffer);
 #else
@@ -613,6 +814,8 @@ static int gptpScaling(gPtpTimeData * td, char **memory_offset_buffer)
 /* gptp core function to copy gptp offset data from shared memory */
 static int updateGptpRsync(RsyncStatus_t *rSync, char **memory_offset_buffer)
 {
+    int rc;
+
     if ((rSync == NULL) || (*memory_offset_buffer == NULL)) {
         GPTP_LOG_ERROR("updateGptpRsync failure %p %p\n", rSync, *memory_offset_buffer);
         return false;
@@ -625,7 +828,17 @@ static int updateGptpRsync(RsyncStatus_t *rSync, char **memory_offset_buffer)
         GPTP_LOG_ERROR("updateGptpRsync: null ptimedata pointer\n");
         return false;
     }
-    pthread_mutex_lock((pthread_mutex_t *) *memory_offset_buffer);
+
+    rc = mutex_timedlock_ms((pthread_mutex_t *) *memory_offset_buffer, 50);
+    if (rc == EOWNERDEAD) {
+        GPTP_LOG_ERROR("updateGptpRsync: SHM mutex owner died (EOWNERDEAD), recovering\n");
+        pthread_mutex_consistent((pthread_mutex_t *) *memory_offset_buffer);
+        pthread_mutex_unlock((pthread_mutex_t *) *memory_offset_buffer);
+        return false;
+    } else if (rc != 0) {
+        GPTP_LOG_ERROR("updateGptpRsync: SHM mutex timedlock failed rc=%d\n", rc);
+        return false;
+    }
     ptimedata->reverseSyncEnabled = rSync->reverseSyncEnabled;
     ptimedata->reverseSyncDomain = rSync->reverseSyncDomain;
     ptimedata->reverseSyncRate = rSync->reverseSyncRate;
@@ -999,6 +1212,9 @@ static int gptpDaemonClientInit(void)
         return false;
     }
 
+    /* Mark the thread as live; gptpDaemonClientDeInit must join it exactly once. */
+    thread_running = true;
+
     ret = pthread_setname_np(thread_id, "gptpDaemonSrv");
 
     if (ret != 0) {
@@ -1014,25 +1230,31 @@ static void gptpDaemonClientDeInit(void)
 #ifndef AVB_FEATURE_GVM_MODE
     char data = '1';
     int ret = 0;
+
+    if (!bServiceConnect) {
+        goto cleanup_pipes;
+    }
+
     bServiceConnect = false;
 
     if (pipefd[1] != -1) {
         write(pipefd[1], &data, 1);
     }
 
-    ret = pthread_join(thread_id, NULL);
-
-    if (ret != 0) {
-        GPTP_LOG_ERROR("gptpDaemonClientDeInit: failed -->%s\n", strerror(errno));
+    if (thread_running) {
+        ret = pthread_join(thread_id, NULL);
+        thread_running = false;
+        if (ret != 0) {
+            GPTP_LOG_ERROR("gptpDaemonClientDeInit: failed -->%s\n", strerror(errno));
+        }
     }
 
     if (sock > 0) {
         close(sock);
         sock = -1;
     }
-
+cleanup_pipes:
 #endif
-
     // Release the Pipe
     if (pipefd[0] != -1) {
         close(pipefd[0]);
@@ -1637,7 +1859,17 @@ bool gptpGetSyncMeasurementData(syncMesaurementData_t *syncData)
     }
 
     sct_gptp_data* data = (sct_gptp_data*)gPtpSCTMmap;
-    pthread_mutex_lock((pthread_mutex_t *) &data->lock);
+    int sct_rc;
+    sct_rc = mutex_timedlock_ms((pthread_mutex_t *) &data->lock, 50);
+    if (sct_rc == EOWNERDEAD) {
+        GPTP_LOG_ERROR("gptpGetSyncMeasurementData: SCT mutex owner died, recovering\n");
+        pthread_mutex_consistent((pthread_mutex_t *) &data->lock);
+        pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
+        return false;
+    } else if (sct_rc != 0) {
+        GPTP_LOG_ERROR("gptpGetSyncMeasurementData: SCT mutex timedlock failed rc=%d\n", sct_rc);
+        return false;
+    }
     memcpy(syncData, &data->syncData,
            sizeof(syncMesaurementData_t));
     pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
@@ -1676,7 +1908,17 @@ bool gptpGetPDelayMeasurementData(pDelayMeasurementData_t *delayData)
     }
 
     sct_gptp_data* data = (sct_gptp_data*)gPtpSCTMmap;
-    pthread_mutex_lock((pthread_mutex_t *) &data->lock);
+    int sct_rc;
+    sct_rc = mutex_timedlock_ms((pthread_mutex_t *) &data->lock, 50);
+    if (sct_rc == EOWNERDEAD) {
+        GPTP_LOG_ERROR("gptpGetPDelayMeasurementData: SCT mutex owner died, recovering\n");
+        pthread_mutex_consistent((pthread_mutex_t *) &data->lock);
+        pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
+        return false;
+    } else if (sct_rc != 0) {
+        GPTP_LOG_ERROR("gptpGetPDelayMeasurementData: SCT mutex timedlock failed rc=%d\n", sct_rc);
+        return false;
+    }
     memcpy(delayData, &data->delayData,
            sizeof(pDelayMeasurementData_t));
     pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
@@ -1703,6 +1945,21 @@ bool gptpGetPDelayMeasurementData(pDelayMeasurementData_t *delayData)
     return ret;
 }
 
+static bool gptpIsTscActive(void)
+{
+#ifdef TSC_FEATURE
+    if (gPtpMmap == NULL)
+        return false;
+    gPtpTimeData *td = (gPtpTimeData *)(gPtpMmap + sizeof(pthread_mutex_t));
+    bool active = td->tsc_active;
+    GPTP_LOG_INFO("gptpIsTscActive: tsc_active=%d — %s\n",
+                  active, active ? "using ETU path" : "using fallback path");
+    return active;
+#else
+    return false;
+#endif /* TSC_FEATURE */
+}
+
 bool getgPTPStatus(gptpStatsType_t *status)
 {
     int ret = false;
@@ -1720,10 +1977,22 @@ bool getgPTPStatus(gptpStatsType_t *status)
     }
 
     sct_gptp_data* data = (sct_gptp_data*)gPtpSCTMmap;
-    pthread_mutex_lock((pthread_mutex_t *) &data->lock);
+    int sct_rc;
+    sct_rc = mutex_timedlock_ms((pthread_mutex_t *) &data->lock, 50);
+    if (sct_rc == EOWNERDEAD) {
+        GPTP_LOG_ERROR("getgPTPStatus: SCT mutex owner died, recovering\n");
+        pthread_mutex_consistent((pthread_mutex_t *) &data->lock);
+        pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
+        return false;
+    } else if (sct_rc != 0) {
+        GPTP_LOG_ERROR("getgPTPStatus: SCT mutex timedlock failed rc=%d\n", sct_rc);
+        return false;
+    }
     memcpy(status, &data->status,
            sizeof(gptpStatsType_t));
     pthread_mutex_unlock((pthread_mutex_t *) &data->lock);
+    /* Set tsc_active after memcpy to prevent overwrite by SCT shared memory copy */
+    status->tsc_active = gptpIsTscActive();
     ret = true;
 #ifdef LIBGPTP_DEBUG
     GPTP_LOG_INFO("qgptp Status Data: gptp_status %d rate_deviation %f IsMaster %d offset %"PRIu64" ",
@@ -1811,27 +2080,28 @@ bool gptpGetCurgPtpMonotonicPair_s(uint64_t *gptp_time_cur,
     seq1 = (std::atomic<uint32_t> *)(gPtpMmap + sizeof(std::atomic<uint32_t>));
 
     do {
+        count++;
+
         a = seq0->load();
         b = seq1->load();
 
         if (clock_gettime(gPtpClockid, &ts)) {
             GPTP_LOG_ERROR("clock_gettime failed 0x%x (%s)\n", errno, strerror(errno));
-            return false;
+            continue;
         }
 
         if (ts.tv_sec == 0 && ts.tv_nsec == 0) {
             GPTP_LOG_WARNING("gptp time read taking longer time\n");
-            return false;
+            continue;
         }
 
         gptp_mem = (uint64_t *) (gPtpMmap + 0x1000 - 3 * sizeof(uint64_t));
         mono_mem = (uint64_t *) (gPtpMmap + 0x1000 - 4 * sizeof(uint64_t));
         *gptp_time_cur = *gptp_mem;
         *mono_time_cur = *mono_mem;
-        count++;
     } while ((a != b || a != seq0->load() || b != seq1->load()) && count < 3);
 
-    if (count >= 3) {
+    if ((count >= 3) || (ts.tv_sec == 0 && ts.tv_nsec == 0)) {
         return false;
     }
 
@@ -1872,6 +2142,9 @@ bool isGptpInProxyMode(void)
 /* public API to init gptp time scaling */
 bool gptpInit(void)
 {
+
+    helpergptplogRegister();
+
 #ifdef LE_GVM
     gptp_fd = open("/dev/gptp", O_RDWR);
 
@@ -1899,12 +2172,96 @@ bool gptpDeinit(void)
 
 #else
     LOCK();
+    if (!bInitialized && !bServiceConnect) {
+        UNLOCK();
+        GPTP_LOG_WARNING("gptpDeinit: already deinitialized or never initialized, ignoring\n");
+        return false;
+    }
     gptpMemDeinit(gPtpShmFd, &gPtpMmap);
     gptpClkDeInit(gptpPhcFd);
     bInitialized = false;
     UNLOCK();
     gptpDaemonClientDeInit();
 #endif
+    helpergptplogUnregister();
+    return true;
+}
+
+bool gptpGetEtuTimestamps(uint8_t etu_index, uint64_t *avtp_time_ns,
+                          uint64_t *qtimer_time_ns)
+{
+    if (!avtp_time_ns || !qtimer_time_ns)
+        return false;
+
+#ifdef TSC_FEATURE
+    if (gptpIsTscActive()) {
+        struct ptp_extts_request extts_request;
+        struct ptp_extts_event ptp_event;
+        struct ptp_extts_event qtime_event;
+        int cnt;
+
+        memset(&extts_request, 0, sizeof(extts_request));
+        extts_request.index = etu_index;
+        extts_request.flags = PTP_ENABLE_FEATURE;
+
+        if (ioctl(gptpPhcFd, PTP_EXTTS_REQUEST, &extts_request) == 0) {
+            cnt = read(gptpPhcFd, &ptp_event, sizeof(ptp_event));
+            if (cnt == (int)sizeof(ptp_event)) {
+                cnt = read(gptpPhcFd, &qtime_event, sizeof(qtime_event));
+                if (cnt == (int)sizeof(qtime_event)) {
+                    *avtp_time_ns   = ptpClockTimeToNs(ptp_event.t);
+                    *qtimer_time_ns = extractQtimerNs(&qtime_event.t);
+                    return true;
+                }
+                GPTP_LOG_ERROR("gptpGetEtuTimestamps: read QTimer event failed\n");
+            } else {
+                GPTP_LOG_ERROR("gptpGetEtuTimestamps: read AVTP event failed\n");
+            }
+        } else {
+            GPTP_LOG_ERROR("gptpGetEtuTimestamps: ioctl PTP_EXTTS_REQUEST failed\n");
+        }
+        GPTP_LOG_WARNING("gptpGetEtuTimestamps: ETU failed, falling back to PTP_SYS_OFFSET\n");
+    }  /* if (gptpIsTscActive()) */
+#endif /* TSC_FEATURE */
+
+    /* Fallback path (non-TSC always; TSC when inactive or ETU ioctl/read fails):
+     * use PTP_SYS_OFFSET for AVTP time and cntvct_el0 for QTimer. */
+    struct ptp_sys_offset offset;
+    struct ptp_clock_time *pct;
+    struct ptp_clock_time *dev_best = NULL;
+    int64_t interval = LLONG_MAX;
+    unsigned i;
+    uint64_t qticks = 0, qfreq = 0;
+
+    memset(&offset, 0, sizeof(offset));
+    offset.n_samples = PTP_MAX_SAMPLES;
+
+    if (ioctl(gptpPhcFd, PTP_SYS_OFFSET, &offset) == -1) {
+        GPTP_LOG_ERROR("gptpGetEtuTimestamps: PTP_SYS_OFFSET fallback failed\n");
+        return false;
+    }
+
+    pct = &offset.ts[0];
+    for (i = 0; i < offset.n_samples; ++i) {
+        int64_t t = ptpClockTimeDiffNs(pct + 2*i + 2, pct + 2*i);
+        if (t < interval) {
+            dev_best = pct + 2*i + 1;
+            interval = t;
+        }
+    }
+    if (!dev_best)
+        return false;
+
+    *avtp_time_ns = ptpClockTimeToNs(*dev_best);
+
+#if __aarch64__
+    asm volatile("mrs %0, cntvct_el0" : "=r"(qticks));
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(qfreq));
+#else
+    asm volatile("mrrc p15, 1, %Q0, %R0, c14" : "=r"(qticks));
+    qfreq = 19200000ULL;
+#endif
+    *qtimer_time_ns = (qfreq > 0) ? QTIMER_TICKS_TO_NS(qticks) : 0;
     return true;
 }
 
